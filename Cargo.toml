@@ -1,0 +1,24 @@
+[package]
+name = "laravel-rust-ai-credits"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+authors = ["Kitze <kitze@kitze.io>"]
+repository = "https://github.com/kitze/laravel-rust-ai-credits"
+readme = "README.md"
+description = "Atomic AI credit accounts, double-spend-proof reservations, idempotent grants/clawbacks, and fenced meter outbox for Laravel for Rust."
+keywords = ["laravel", "ai", "credits", "billing", "metering"]
+categories = ["web-programming"]
+
+[dependencies]
+laravel-rust = { version = "0.1.6", default-features = false, features = ["database"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+laravel-rust = { version = "0.1.6", default-features = false, features = ["database-sqlite"] }
+tokio = { version = "1", features = ["sync", "macros", "time"] }
