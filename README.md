@@ -201,7 +201,7 @@ Atomic AI credit accounts, double\-spend\-proof reservations, idempotent grants/
 
 # laravel-rust-ai-credits
 
-Atomic AI credit accounts, double-spend-proof reservations, idempotent grants/clawbacks, and a fenced at-least-once meter outbox for **Laravel for Rust** (`laravel-rust 0.1.6`).
+Atomic AI credit accounts, double-spend-proof reservations, idempotent grants/clawbacks, and a fenced at-least-once meter outbox for **Laravel for Rust** (`laravel-rust 0.2.0`).
 
 > **Supported databases:** PostgreSQL and SQLite (`ON CONFLICT ... DO NOTHING`).
 

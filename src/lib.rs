@@ -17,6 +17,8 @@ pub use crate::models::{
 };
 pub use crate::service::{AiCreditsError, AiCreditsService, GrantCredits, ReserveCredits};
 
+laravel::db::migrations!(fn migrations = "database/migrations");
+
 pub struct AiCreditsServiceProvider;
 
 impl ServiceProvider for AiCreditsServiceProvider {
@@ -26,7 +28,7 @@ impl ServiceProvider for AiCreditsServiceProvider {
 
     fn register(&self, app: &mut Registrar) {
         app.migrations()
-            .add(laravel::db::migrations!("database/migrations"));
+            .add(migrations());
 
         app.singleton(async |app| {
             let config = app.config().section::<AiCreditsConfig>().clone();
