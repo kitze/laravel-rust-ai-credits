@@ -568,7 +568,14 @@ impl AiCreditsService {
                         Err(e) => return Ok(Err(e)),
                     };
 
-                    if existing_res.amount != amount
+                    let amount_conflicts = if existing_res.status == ReservationStatus::Committed {
+                        // Partial settlement may have reduced `amount` below the original hold.
+                        amount < existing_res.amount
+                    } else {
+                        existing_res.amount != amount
+                    };
+
+                    if amount_conflicts
                         || existing_res.meter_event_name != meter_event_name
                         || existing_meta_json != metadata_json
                     {
@@ -735,7 +742,14 @@ impl AiCreditsService {
                 };
 
                 match reservation.status {
-                    ReservationStatus::Committed => return Ok(Ok(reservation)),
+                    ReservationStatus::Committed => {
+                        if let Some(req_amt) = actual_amount
+                            && req_amt != reservation.amount
+                        {
+                            return Ok(Err(AiCreditsError::IdempotencyConflict));
+                        }
+                        return Ok(Ok(reservation));
+                    }
                     ReservationStatus::Released | ReservationStatus::Expired => {
                         return Ok(Err(AiCreditsError::InvalidReservationState(
                             reservation.status.as_str().to_owned(),
@@ -780,6 +794,11 @@ impl AiCreditsService {
                             Err(e) => return Ok(Err(e)),
                         };
                         if latest.status == ReservationStatus::Committed {
+                            if let Some(req_amt) = actual_amount
+                                && req_amt != latest.amount
+                            {
+                                return Ok(Err(AiCreditsError::IdempotencyConflict));
+                            }
                             return Ok(Ok(latest));
                         }
                         return Ok(Err(AiCreditsError::InvalidReservationState(
@@ -1045,22 +1064,52 @@ impl AiCreditsService {
             return Ok(FlushOutboxReport::default());
         }
         let batch_size = batch_size.min(200);
-        let scan_now_secs = laravel::now().timestamp().as_second();
+        let max_attempts = self.config.max_outbox_attempts;
+        let lease_secs = self.config.outbox_lease_secs;
+        let sink_timeout = Duration::from_secs(self.config.outbox_sink_timeout_secs);
+        let scan_now = laravel::now().timestamp();
+        let scan_now_secs = scan_now.as_second();
+
+        // Dead-letter any pending rows whose final attempt lease expired (e.g. worker crash/cancel)
+        // or whose attempts already meet a lowered `max_outbox_attempts`, preventing scan starvation.
+        let abandoned_failed = db::query!(
+            "UPDATE ai_credit_outbox
+             SET status = 'failed',
+                 claim_token = NULL,
+                 last_error = CASE
+                     WHEN claim_token IS NOT NULL THEN 'attempts exhausted (worker lost lease mid-delivery)'
+                     ELSE COALESCE(last_error, 'attempts exhausted')
+                 END,
+                 updated_at = {scan_now}
+             WHERE status = 'pending'
+               AND attempts >= {max_attempts}
+               AND next_attempt_at <= {scan_now_secs}"
+        )
+        .update()
+        .await?;
+        if abandoned_failed > 0 {
+            tracing::error!(
+                count = abandoned_failed,
+                "Dead-lettered exhausted AI credits outbox rows after expired lease"
+            );
+        }
 
         let rows = db::query!(
             "SELECT id
              FROM ai_credit_outbox
-             WHERE status = 'pending' AND next_attempt_at <= {scan_now_secs}
+             WHERE status = 'pending'
+               AND attempts < {max_attempts}
+               AND next_attempt_at <= {scan_now_secs}
              ORDER BY next_attempt_at ASC, id ASC
              LIMIT {batch_size}"
         )
         .select()
         .await?;
 
-        let mut report = FlushOutboxReport::default();
-        let max_attempts = self.config.max_outbox_attempts;
-        let lease_secs = self.config.outbox_lease_secs;
-        let sink_timeout = Duration::from_secs(self.config.outbox_sink_timeout_secs);
+        let mut report = FlushOutboxReport {
+            dead_lettered: usize::try_from(abandoned_failed).unwrap_or(usize::MAX),
+            ..FlushOutboxReport::default()
+        };
 
         for row in rows {
             let id: i64 = row.try_get("id")?;
