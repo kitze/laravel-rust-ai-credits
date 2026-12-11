@@ -194,7 +194,7 @@ fn parse_metadata_object(raw: &str) -> Result<Value, AiCreditsError> {
     Ok(parsed)
 }
 
-fn parse_reservation_row(row: &db::AnyRow) -> Result<(CreditReservation, String), AiCreditsError> {
+fn parse_reservation_row(row: &db::Row) -> Result<(CreditReservation, String), AiCreditsError> {
     let id: i64 = row.try_get("id")?;
     let public_id: String = row.try_get("public_id")?;
     let owner_id: String = row.try_get("owner_id")?;

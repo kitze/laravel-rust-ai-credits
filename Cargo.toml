@@ -1,6 +1,6 @@
 [package]
 name = "laravel-rust-ai-credits"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -12,7 +12,7 @@ keywords = ["laravel", "ai", "credits", "billing", "metering"]
 categories = ["web-programming"]
 
 [dependencies]
-laravel-rust = { version = "0.2.0", default-features = false, features = ["database"] }
+laravel-rust = { version = "0.3.0", default-features = false, features = ["database"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -20,5 +20,5 @@ tokio = { version = "1", features = ["time"] }
 tracing = "0.1"
 
 [dev-dependencies]
-laravel-rust = { version = "0.2.0", default-features = false, features = ["database-sqlite"] }
+laravel-rust = { version = "0.3.0", default-features = false, features = ["database-sqlite"] }
 tokio = { version = "1", features = ["sync", "macros", "time"] }
