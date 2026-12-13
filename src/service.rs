@@ -20,6 +20,17 @@ const MAX_METADATA_BYTES: usize = 16 * 1024;
 const MAX_BACKOFF_SECS: i64 = 3600;
 const MAX_LAST_ERROR_CHARS: usize = 300;
 const MAX_ACCOUNT_BALANCE: i64 = 1_000_000_000_000;
+const CORRUPTED_TX_PREFIX: &str = "AI_CREDITS_CORRUPTED:";
+const SWEEP_INVARIANT_ERR: &str = "AI_CREDITS_SWEEP_INVARIANT_VIOLATION";
+const SWEEP_QUARANTINE_SECS: i64 = 60;
+
+fn extract_corrupted_tx_error(err: &laravel::Error) -> Option<AiCreditsError> {
+    let text = err.to_string();
+    let idx = text.find(CORRUPTED_TX_PREFIX)?;
+    Some(AiCreditsError::CorruptedState(
+        text[idx + CORRUPTED_TX_PREFIX.len()..].to_owned(),
+    ))
+}
 
 #[derive(Debug, thiserror::Error, Status)]
 #[non_exhaustive]
@@ -297,8 +308,8 @@ impl AiCreditsService {
             db::transaction(async move |tx| {
                 let inserted = db::query!(
                     tx,
-                    "INSERT INTO ai_credit_grants (owner_id, idempotency_key, amount, reason, created_at)
-                     VALUES ({owner_for_tx}, {idempotency_key}, {amount}, {reason}, {now})
+                    "INSERT INTO ai_credit_grants (owner_id, idempotency_key, amount, requested_amount, allow_partial, reason, created_at)
+                     VALUES ({owner_for_tx}, {idempotency_key}, {amount}, {amount}, NULL, {reason}, {now})
                      ON CONFLICT (idempotency_key) DO NOTHING"
                 )
                 .insert()
@@ -307,7 +318,8 @@ impl AiCreditsService {
                 if inserted.rows_affected() == 0 {
                     let existing = db::query!(
                         tx,
-                        "SELECT owner_id, amount, reason FROM ai_credit_grants
+                        "SELECT owner_id, COALESCE(requested_amount, amount) AS requested_amount, allow_partial, reason
+                         FROM ai_credit_grants
                          WHERE idempotency_key = {idempotency_key} LIMIT 1"
                     )
                     .select_one()
@@ -317,9 +329,13 @@ impl AiCreditsService {
                         return Err(laravel::Error::msg("conflicting grant row missing"));
                     };
                     let prev_owner: String = row.try_get("owner_id")?;
-                    let prev_amount: i64 = row.try_get("amount")?;
+                    let prev_amount: i64 = row.try_get("requested_amount")?;
+                    let prev_allow_partial: Option<bool> = row.try_get("allow_partial")?;
                     let prev_reason: String = row.try_get("reason")?;
-                    if prev_owner != owner_for_tx || prev_amount != amount || prev_reason != reason
+                    if prev_owner != owner_for_tx
+                        || prev_amount != amount
+                        || prev_allow_partial.is_some()
+                        || prev_reason != reason
                     {
                         return Ok(Err(AiCreditsError::IdempotencyConflict));
                     }
@@ -361,7 +377,8 @@ impl AiCreditsService {
                 let reserved: i64 = acct_row.try_get("reserved")?;
                 match CreditAccount::try_new(owner_for_tx, balance, reserved) {
                     Ok(acct) => Ok(Ok(acct)),
-                    Err(msg) => Ok(Err(AiCreditsError::CorruptedState(msg))),
+                    // Return an outer Err so the transaction rolls back all mutations on corrupted state.
+                    Err(msg) => Err(laravel::Error::msg(format!("{CORRUPTED_TX_PREFIX}{msg}"))),
                 }
             })
             .await;
@@ -371,7 +388,13 @@ impl AiCreditsService {
             Err(err) if err.to_string().contains("BALANCE_CAPACITY_EXCEEDED") => {
                 Err(AiCreditsError::BalanceCapacityExceeded)
             }
-            Err(err) => Err(err.into()),
+            Err(err) => {
+                if let Some(corrupted) = extract_corrupted_tx_error(&err) {
+                    Err(corrupted)
+                } else {
+                    Err(err.into())
+                }
+            }
         }
     }
 
@@ -403,10 +426,12 @@ impl AiCreditsService {
 
         let tx_outcome: Result<Result<CreditAccount, AiCreditsError>, laravel::Error> =
             db::transaction(async move |tx| {
+                // Record the immutable request parameters first to arbitrate concurrent replays,
+                // then update `amount` to the exact `-applied` ledger delta once computed.
                 let inserted = db::query!(
                     tx,
-                    "INSERT INTO ai_credit_grants (owner_id, idempotency_key, amount, reason, created_at)
-                     VALUES ({owner_for_tx}, {idempotency_key}, {neg_amount}, {reason}, {now})
+                    "INSERT INTO ai_credit_grants (owner_id, idempotency_key, amount, requested_amount, allow_partial, reason, created_at)
+                     VALUES ({owner_for_tx}, {idempotency_key}, 0, {neg_amount}, {allow_partial}, {reason}, {now})
                      ON CONFLICT (idempotency_key) DO NOTHING"
                 )
                 .insert()
@@ -415,7 +440,8 @@ impl AiCreditsService {
                 if inserted.rows_affected() == 0 {
                     let existing = db::query!(
                         tx,
-                        "SELECT owner_id, amount, reason FROM ai_credit_grants
+                        "SELECT owner_id, COALESCE(requested_amount, amount) AS requested_amount, allow_partial, reason
+                         FROM ai_credit_grants
                          WHERE idempotency_key = {idempotency_key} LIMIT 1"
                     )
                     .select_one()
@@ -424,24 +450,68 @@ impl AiCreditsService {
                         return Err(laravel::Error::msg("conflicting revoke row missing"));
                     };
                     let prev_owner: String = row.try_get("owner_id")?;
-                    let prev_amount: i64 = row.try_get("amount")?;
+                    let prev_requested: i64 = row.try_get("requested_amount")?;
+                    let prev_allow_partial: Option<bool> = row.try_get("allow_partial")?;
                     let prev_reason: String = row.try_get("reason")?;
                     if prev_owner != owner_for_tx
-                        || prev_amount != neg_amount
+                        || prev_requested != neg_amount
+                        || prev_allow_partial != Some(allow_partial)
                         || prev_reason != reason
                     {
                         return Ok(Err(AiCreditsError::IdempotencyConflict));
                     }
                 } else if allow_partial {
-                    db::query!(
+                    // Acquire row-level write lock on the account before computing exact partial delta.
+                    let locked = db::query!(
                         tx,
                         "UPDATE ai_credit_accounts
-                         SET balance = CASE
-                             WHEN (balance - reserved) >= {requested} THEN balance - {requested}
-                             ELSE reserved
-                         END,
-                         updated_at = {now}
+                         SET updated_at = {now}
                          WHERE owner_id = {owner_for_tx}"
+                    )
+                    .update()
+                    .await?;
+
+                    let applied = if locked == 1 {
+                        let row = db::query!(
+                            tx,
+                            "SELECT balance, reserved FROM ai_credit_accounts WHERE owner_id = {owner_for_tx} LIMIT 1"
+                        )
+                        .select_one()
+                        .await?
+                        .ok_or_else(|| laravel::Error::msg("locked account missing during partial revoke"))?;
+                        let balance: i64 = row.try_get("balance")?;
+                        let reserved: i64 = row.try_get("reserved")?;
+                        let acct = CreditAccount::try_new(owner_for_tx.clone(), balance, reserved)
+                            .map_err(|msg| {
+                                laravel::Error::msg(format!("{CORRUPTED_TX_PREFIX}{msg}"))
+                            })?;
+                        let applied = requested.min(acct.available);
+                        if applied > 0 {
+                            let updated = db::query!(
+                                tx,
+                                "UPDATE ai_credit_accounts
+                                 SET balance = balance - {applied}, updated_at = {now}
+                                 WHERE owner_id = {owner_for_tx} AND (balance - reserved) >= {applied}"
+                            )
+                            .update()
+                            .await?;
+                            if updated != 1 {
+                                return Err(laravel::Error::msg(format!(
+                                    "{CORRUPTED_TX_PREFIX}account state changed under partial revoke lock"
+                                )));
+                            }
+                        }
+                        applied
+                    } else {
+                        0
+                    };
+
+                    let applied_delta = -applied;
+                    db::query!(
+                        tx,
+                        "UPDATE ai_credit_grants
+                         SET amount = {applied_delta}
+                         WHERE idempotency_key = {idempotency_key}"
                     )
                     .update()
                     .await?;
@@ -457,6 +527,15 @@ impl AiCreditsService {
                     if updated != 1 {
                         return Err(laravel::Error::msg("REVOKE_INSUFFICIENT"));
                     }
+
+                    db::query!(
+                        tx,
+                        "UPDATE ai_credit_grants
+                         SET amount = {neg_amount}
+                         WHERE idempotency_key = {idempotency_key}"
+                    )
+                    .update()
+                    .await?;
                 }
 
                 let acct_row = db::query!(
@@ -472,7 +551,10 @@ impl AiCreditsService {
                         let reserved: i64 = row.try_get("reserved")?;
                         match CreditAccount::try_new(owner_for_tx, balance, reserved) {
                             Ok(acct) => Ok(Ok(acct)),
-                            Err(msg) => Ok(Err(AiCreditsError::CorruptedState(msg))),
+                            // Return an outer Err so the transaction rolls back all mutations on corrupted state.
+                            Err(msg) => {
+                                Err(laravel::Error::msg(format!("{CORRUPTED_TX_PREFIX}{msg}")))
+                            }
                         }
                     }
                     None => Ok(Ok(CreditAccount {
@@ -490,7 +572,13 @@ impl AiCreditsService {
             Err(err) if err.to_string().contains("REVOKE_INSUFFICIENT") => {
                 Err(AiCreditsError::InsufficientCredits)
             }
-            Err(err) => Err(err.into()),
+            Err(err) => {
+                if let Some(corrupted) = extract_corrupted_tx_error(&err) {
+                    Err(corrupted)
+                } else {
+                    Err(err.into())
+                }
+            }
         }
     }
 
@@ -516,35 +604,37 @@ impl AiCreditsService {
             )));
         }
 
-        let ttl_secs = req
-            .ttl_secs
-            .unwrap_or(self.config.default_reservation_ttl_secs);
+        let explicit_ttl = req.ttl_secs;
+        let ttl_secs = explicit_ttl.unwrap_or(self.config.default_reservation_ttl_secs);
         if !(MIN_RESERVATION_TTL_SECS..=MAX_RESERVATION_TTL_SECS).contains(&ttl_secs) {
             return Err(AiCreditsError::InvalidInput(format!(
                 "ttl_secs must be {MIN_RESERVATION_TTL_SECS}..={MAX_RESERVATION_TTL_SECS}"
             )));
         }
 
-        let now = laravel::now().timestamp();
-        let expires_at = now
-            .as_second()
-            .checked_add(ttl_secs)
-            .ok_or_else(|| AiCreditsError::InvalidInput("expiry timestamp overflow".into()))?;
         let amount = req.amount;
         let public_id = format!("res_{}", laravel::str::random(24));
 
         let tx_outcome: Result<Result<ReserveOutcome, AiCreditsError>, laravel::Error> =
             db::transaction(async move |tx| {
+                let now = laravel::now().timestamp();
+                let initial_expires_at = now
+                    .as_second()
+                    .checked_add(ttl_secs)
+                    .ok_or_else(|| laravel::Error::msg("RESERVE_EXPIRY_OVERFLOW"))?;
+
                 // Claim (owner_id, idempotency_key) atomically first so concurrent replays do not
                 // misreport InsufficientCredits or 500 unique-constraint errors.
                 let inserted = db::query!(
                     tx,
                     "INSERT INTO ai_credit_reservations
-                        (public_id, owner_id, idempotency_key, amount, status, meter_event_name,
-                         metadata_json, expires_at, finalized_at, created_at, updated_at)
+                        (public_id, owner_id, idempotency_key, amount, reserved_amount, ttl_secs,
+                         status, meter_event_name, metadata_json, expires_at, finalized_at,
+                         created_at, updated_at)
                      VALUES
-                        ({public_id}, {owner_id}, {idempotency_key}, {amount}, 'reserved', {meter_event_name},
-                         {metadata_json}, {expires_at}, NULL, {now}, {now})
+                        ({public_id}, {owner_id}, {idempotency_key}, {amount}, {amount}, {ttl_secs},
+                         'reserved', {meter_event_name}, {metadata_json}, {initial_expires_at}, NULL,
+                         {now}, {now})
                      ON CONFLICT (owner_id, idempotency_key) DO NOTHING"
                 )
                 .insert()
@@ -553,8 +643,10 @@ impl AiCreditsService {
                 if inserted.rows_affected() == 0 {
                     let row = db::query!(
                         tx,
-                        "SELECT id, public_id, owner_id, idempotency_key, amount, status, meter_event_name,
-                                metadata_json, expires_at, finalized_at
+                        "SELECT id, public_id, owner_id, idempotency_key, amount,
+                                COALESCE(reserved_amount, amount) AS reserved_amount,
+                                ttl_secs, status, meter_event_name, metadata_json,
+                                expires_at, finalized_at
                          FROM ai_credit_reservations
                          WHERE owner_id = {owner_id} AND idempotency_key = {idempotency_key}
                          LIMIT 1"
@@ -563,19 +655,33 @@ impl AiCreditsService {
                     .await?
                     .ok_or_else(|| laravel::Error::msg("conflicting reservation missing"))?;
 
+                    let existing_reserved_amount: i64 = row.try_get("reserved_amount")?;
+                    let existing_ttl_secs: Option<i64> = row.try_get("ttl_secs")?;
                     let (existing_res, existing_meta_json) = match parse_reservation_row(&row) {
                         Ok(v) => v,
                         Err(e) => return Ok(Err(e)),
                     };
 
                     let amount_conflicts = if existing_res.status == ReservationStatus::Committed {
-                        // Partial settlement may have reduced `amount` below the original hold.
-                        amount < existing_res.amount
+                        // Partial settlement updates `amount` to the charged amount while preserving
+                        // the original hold in `reserved_amount`.
+                        amount != existing_reserved_amount && amount != existing_res.amount
                     } else {
-                        existing_res.amount != amount
+                        existing_reserved_amount != amount
+                    };
+
+                    let ttl_conflicts = match existing_ttl_secs {
+                        Some(stored_ttl) if existing_res.status == ReservationStatus::Reserved => {
+                            stored_ttl != ttl_secs
+                        }
+                        Some(stored_ttl) => {
+                            explicit_ttl.is_some_and(|requested_ttl| requested_ttl != stored_ttl)
+                        }
+                        None => false,
                     };
 
                     if amount_conflicts
+                        || ttl_conflicts
                         || existing_res.meter_event_name != meter_event_name
                         || existing_meta_json != metadata_json
                     {
@@ -605,6 +711,24 @@ impl AiCreditsService {
                     return Err(laravel::Error::msg("RESERVE_INSUFFICIENT"));
                 }
 
+                // Refresh expiration AFTER acquiring the account hold so pool/lock wait times do
+                // not eat into the reservation's active TTL.
+                let post_lock_now = laravel::now().timestamp();
+                let fresh_expires_at = post_lock_now
+                    .as_second()
+                    .checked_add(ttl_secs)
+                    .ok_or_else(|| laravel::Error::msg("RESERVE_EXPIRY_OVERFLOW"))?;
+                if fresh_expires_at > initial_expires_at {
+                    db::query!(
+                        tx,
+                        "UPDATE ai_credit_reservations
+                         SET expires_at = {fresh_expires_at}, updated_at = {post_lock_now}
+                         WHERE public_id = {public_id}"
+                    )
+                    .update()
+                    .await?;
+                }
+
                 let row = db::query!(
                     tx,
                     "SELECT id, public_id, owner_id, idempotency_key, amount, status, meter_event_name,
@@ -619,7 +743,7 @@ impl AiCreditsService {
 
                 match parse_reservation_row(&row) {
                     Ok((res, _)) => Ok(Ok(ReserveOutcome::Created(res))),
-                    Err(e) => Err(laravel::Error::msg(format!("CORRUPTED:{e}"))),
+                    Err(e) => Err(laravel::Error::msg(format!("{CORRUPTED_TX_PREFIX}{e}"))),
                 }
             })
             .await;
@@ -629,7 +753,16 @@ impl AiCreditsService {
             Err(err) if err.to_string().contains("RESERVE_INSUFFICIENT") => {
                 Err(AiCreditsError::InsufficientCredits)
             }
-            Err(err) => Err(err.into()),
+            Err(err) if err.to_string().contains("RESERVE_EXPIRY_OVERFLOW") => {
+                Err(AiCreditsError::InvalidInput("expiry timestamp overflow".into()))
+            }
+            Err(err) => {
+                if let Some(corrupted) = extract_corrupted_tx_error(&err) {
+                    Err(corrupted)
+                } else {
+                    Err(err.into())
+                }
+            }
         }
     }
 
@@ -648,42 +781,59 @@ impl AiCreditsService {
             )));
         }
 
-        let now = laravel::now().timestamp();
-        let new_expires_at = now
-            .as_second()
-            .checked_add(extra_ttl_secs)
-            .ok_or_else(|| AiCreditsError::InvalidInput("expiry timestamp overflow".into()))?;
+        let tx_outcome: Result<Result<CreditReservation, AiCreditsError>, laravel::Error> =
+            db::transaction(async move |tx| {
+                let now = laravel::now().timestamp();
+                let new_expires_at = now
+                    .as_second()
+                    .checked_add(extra_ttl_secs)
+                    .ok_or_else(|| laravel::Error::msg("EXTEND_EXPIRY_OVERFLOW"))?;
 
-        let updated = db::query!(
-            "UPDATE ai_credit_reservations
-             SET expires_at = CASE WHEN {new_expires_at} > expires_at THEN {new_expires_at} ELSE expires_at END,
-                 updated_at = {now}
-             WHERE public_id = {public_id} AND owner_id = {owner_id} AND status = 'reserved'"
-        )
-        .update()
-        .await?;
+                let updated = db::query!(
+                    tx,
+                    "UPDATE ai_credit_reservations
+                     SET expires_at = CASE WHEN {new_expires_at} > expires_at THEN {new_expires_at} ELSE expires_at END,
+                         updated_at = {now}
+                     WHERE public_id = {public_id} AND owner_id = {owner_id} AND status = 'reserved'"
+                )
+                .update()
+                .await?;
 
-        let Some(row) = db::query!(
-            "SELECT id, public_id, owner_id, idempotency_key, amount, status, meter_event_name,
-                    metadata_json, expires_at, finalized_at
-             FROM ai_credit_reservations
-             WHERE public_id = {public_id} AND owner_id = {owner_id}
-             LIMIT 1"
-        )
-        .select_one()
-        .await?
-        else {
-            return Err(AiCreditsError::NotFound);
-        };
+                let Some(row) = db::query!(
+                    tx,
+                    "SELECT id, public_id, owner_id, idempotency_key, amount, status, meter_event_name,
+                            metadata_json, expires_at, finalized_at
+                     FROM ai_credit_reservations
+                     WHERE public_id = {public_id} AND owner_id = {owner_id}
+                     LIMIT 1"
+                )
+                .select_one()
+                .await?
+                else {
+                    return Ok(Err(AiCreditsError::NotFound));
+                };
 
-        let (res, _) = parse_reservation_row(&row)?;
-        if updated != 1 {
-            return Err(AiCreditsError::InvalidReservationState(
-                res.status.as_str().to_owned(),
-            ));
+                let (res, _) = match parse_reservation_row(&row) {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Err(e)),
+                };
+                if updated != 1 {
+                    return Ok(Err(AiCreditsError::InvalidReservationState(
+                        res.status.as_str().to_owned(),
+                    )));
+                }
+
+                Ok(Ok(res))
+            })
+            .await;
+
+        match tx_outcome {
+            Ok(inner) => inner,
+            Err(err) if err.to_string().contains("EXTEND_EXPIRY_OVERFLOW") => {
+                Err(AiCreditsError::InvalidInput("expiry timestamp overflow".into()))
+            }
+            Err(err) => Err(err.into()),
         }
-
-        Ok(res)
     }
 
     /// Atomically commits a reservation: deducts `balance` & `reserved`, and enqueues a durable
@@ -982,18 +1132,39 @@ impl AiCreditsService {
         let rows = db::query!(
             "SELECT id, owner_id, amount
              FROM ai_credit_reservations
-             WHERE status = 'reserved' AND expires_at <= {now_secs}
-             ORDER BY expires_at ASC
+             WHERE status = 'reserved'
+               AND expires_at <= {now_secs}
+               AND sweep_retry_at <= {now_secs}
+             ORDER BY expires_at ASC, id ASC
              LIMIT {limit}"
         )
         .select()
         .await?;
 
+        let quarantine_until = now_secs.saturating_add(SWEEP_QUARANTINE_SECS);
         let mut released_count = 0u64;
         for row in rows {
             let res_id: i64 = row.try_get("id")?;
-            let owner_id: String = row.try_get("owner_id")?;
-            let amount: i64 = row.try_get("amount")?;
+            let (owner_id, amount) = match (row.try_get::<String>("owner_id"), row.try_get::<i64>("amount")) {
+                (Ok(owner_id), Ok(amount)) => (owner_id, amount),
+                (owner_res, amount_res) => {
+                    tracing::error!(
+                        reservation_id = res_id,
+                        owner_err = ?owner_res.err(),
+                        amount_err = ?amount_res.err(),
+                        quarantine_until,
+                        "Deferring reservation with undecodable row fields during expiry sweep"
+                    );
+                    db::query!(
+                        "UPDATE ai_credit_reservations
+                         SET sweep_retry_at = {quarantine_until}, updated_at = {now}
+                         WHERE id = {res_id} AND status = 'reserved'"
+                    )
+                    .update()
+                    .await?;
+                    continue;
+                }
+            };
             let owner_log = owner_id.clone();
 
             let result: Result<bool, laravel::Error> = db::transaction(async move |tx| {
@@ -1020,9 +1191,7 @@ impl AiCreditsService {
                 .await?;
 
                 if acct_updated != 1 {
-                    return Err(laravel::Error::msg(
-                        "ai_credit_accounts invariant violation during expiry sweep",
-                    ));
+                    return Err(laravel::Error::msg(SWEEP_INVARIANT_ERR));
                 }
 
                 Ok(true)
@@ -1032,13 +1201,23 @@ impl AiCreditsService {
             match result {
                 Ok(true) => released_count += 1,
                 Ok(false) => {}
-                Err(err) => {
+                Err(err) if err.to_string().contains(SWEEP_INVARIANT_ERR) => {
                     tracing::error!(
                         reservation_id = res_id,
                         owner_id = %owner_log,
-                        error = %err,
-                        "Skipping corrupted reservation during expiry sweep"
+                        quarantine_until,
+                        "Deferring corrupted reservation after account invariant violation during expiry sweep"
                     );
+                    db::query!(
+                        "UPDATE ai_credit_reservations
+                         SET sweep_retry_at = {quarantine_until}, updated_at = {now}
+                         WHERE id = {res_id} AND status = 'reserved'"
+                    )
+                    .update()
+                    .await?;
+                }
+                Err(err) => {
+                    return Err(err.into());
                 }
             }
         }
@@ -1170,14 +1349,18 @@ impl AiCreditsService {
                     let fail_now = laravel::now().timestamp();
                     let safe_err = sanitize_sink_error(&err.to_string());
                     tracing::error!(outbox_id = id, error = %safe_err, "Dead-lettering corrupted outbox row");
-                    let _ = db::query!(
+                    let updated = db::query!(
                         "UPDATE ai_credit_outbox
                          SET status = 'failed', claim_token = NULL, last_error = {safe_err}, updated_at = {fail_now}
                          WHERE id = {id} AND status = 'pending' AND claim_token = {claim_token}"
                     )
                     .update()
-                    .await;
-                    report.dead_lettered += 1;
+                    .await?;
+                    if updated == 1 {
+                        report.dead_lettered += 1;
+                    } else {
+                        report.lost_lease += 1;
+                    }
                     continue;
                 }
             };

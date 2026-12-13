@@ -32,10 +32,8 @@ impl ServiceProvider for AiCreditsServiceProvider {
 
         app.singleton(async |app| {
             let config = app.config().section::<AiCreditsConfig>().clone();
-            if let Err(err) = config.validate() {
-                tracing::error!(error = %err, "Invalid AI_CREDITS_* configuration");
-            }
-            Ok(AiCreditsService::new(config))
+            let service = AiCreditsService::try_new(config)?;
+            Ok(service)
         });
     }
 }

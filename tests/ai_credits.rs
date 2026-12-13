@@ -342,5 +342,244 @@ async fn commit_amount_rejects_conflicting_replay_and_reserve_replay_reports_com
             .unwrap_err(),
         AiCreditsError::IdempotencyConflict
     ));
+
+    // Replaying with an unrelated amount above the committed amount (5 or 100, neither 4 nor 10)
+    // is also rejected as IdempotencyConflict now that reserved_amount is preserved.
+    assert!(matches!(
+        credits
+            .reserve(ReserveCredits::new("user_4", 5, "job_partial", "ai_chat"))
+            .await
+            .unwrap_err(),
+        AiCreditsError::IdempotencyConflict
+    ));
+    assert!(matches!(
+        credits
+            .reserve(ReserveCredits::new("user_4", 100, "job_partial", "ai_chat"))
+            .await
+            .unwrap_err(),
+        AiCreditsError::IdempotencyConflict
+    ));
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn partial_revoke_reconciles_ledger_and_enforces_allow_partial_idempotency(
+    app: Application,
+) -> laravel::Result<()> {
+    let credits = app.resolve::<AiCreditsService>().await;
+
+    // Grant 10, reserve 8 -> only 2 available.
+    credits
+        .grant(GrantCredits::new("user_rev", 10, "g_rev_1", "order"))
+        .await
+        .unwrap();
+    credits
+        .reserve(ReserveCredits::new("user_rev", 8, "r_rev_1", "ai_job"))
+        .await
+        .unwrap();
+
+    // Partially revoke 5 -> actually deducts 2, ledger must record amount = -2 (not -5).
+    let after = credits
+        .revoke(GrantCredits::new("user_rev", 5, "rev_partial_1", "refund"), true)
+        .await
+        .unwrap();
+    assert_eq!(after.balance, 8);
+    assert_eq!(after.reserved, 8);
+    assert_eq!(after.available, 0);
+
+    let ledger_sum: i64 = laravel::db::query!(
+        "SELECT COALESCE(SUM(amount), 0) FROM ai_credit_grants WHERE owner_id = 'user_rev'"
+    )
+    .scalar::<i64>()
+    .await?
+    .unwrap();
+    assert_eq!(ledger_sum, after.balance);
+
+    // Exact partial retry succeeds idempotently without changing balance.
+    let retry_ok = credits
+        .revoke(GrantCredits::new("user_rev", 5, "rev_partial_1", "refund"), true)
+        .await
+        .unwrap();
+    assert_eq!(retry_ok.balance, 8);
+
+    // Repeating with allow_partial = false MUST conflict instead of falsely succeeding.
+    assert!(matches!(
+        credits
+            .revoke(GrantCredits::new("user_rev", 5, "rev_partial_1", "refund"), false)
+            .await
+            .unwrap_err(),
+        AiCreditsError::IdempotencyConflict
+    ));
+
+    // Partial revoke on a nonexistent account records ledger delta 0 (still reconciles with 0).
+    let missing = credits
+        .revoke(GrantCredits::new("ghost_user", 5, "rev_ghost", "refund"), true)
+        .await
+        .unwrap();
+    assert_eq!(missing.balance, 0);
+    let ghost_amount: i64 = laravel::db::query!(
+        "SELECT amount FROM ai_credit_grants WHERE idempotency_key = 'rev_ghost'"
+    )
+    .scalar::<i64>()
+    .await?
+    .unwrap();
+    assert_eq!(ghost_amount, 0);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn corrupted_account_rolls_back_grant_and_quarantines_broken_expiry_sweep(
+    app: Application,
+) -> laravel::Result<()> {
+    let credits = app.resolve::<AiCreditsService>().await;
+    let now = laravel::now().timestamp();
+
+    // Seed a corrupted account where reserved > balance (balance=5, reserved=20).
+    laravel::db::query!(
+        "INSERT INTO ai_credit_accounts (owner_id, balance, reserved, created_at, updated_at)
+         VALUES ('corrupt_user', 5, 20, {now}, {now})"
+    )
+    .insert()
+    .await?;
+
+    // Grant +2 leaves balance=7 < reserved=20 -> CorruptedState AND MUST ROLL BACK grant + balance!
+    assert!(matches!(
+        credits
+            .grant(GrantCredits::new("corrupt_user", 2, "g_corrupt", "topup"))
+            .await
+            .unwrap_err(),
+        AiCreditsError::CorruptedState(_)
+    ));
+    let grant_rows: i64 = laravel::db::query!(
+        "SELECT COUNT(*) FROM ai_credit_grants WHERE idempotency_key = 'g_corrupt'"
+    )
+    .scalar::<i64>()
+    .await?
+    .unwrap();
+    assert_eq!(grant_rows, 0, "corrupted grant must roll back ledger insert");
+    let balance_after: i64 = laravel::db::query!(
+        "SELECT balance FROM ai_credit_accounts WHERE owner_id = 'corrupt_user'"
+    )
+    .scalar::<i64>()
+    .await?
+    .unwrap();
+    assert_eq!(balance_after, 5, "corrupted grant must roll back balance mutation");
+
+    // Quarantine broken reservation during expiry sweep with limit = 1 so later expired holds progress.
+    credits
+        .grant(GrantCredits::new("good_user", 10, "g_good", "seed"))
+        .await
+        .unwrap();
+    let good_res = credits
+        .reserve(ReserveCredits::new("good_user", 4, "job_good", "ai_job"))
+        .await
+        .unwrap()
+        .into_reservation();
+
+    let past1 = now.as_second() - 100;
+    let past2 = now.as_second() - 50;
+    // Insert an earlier expired reservation pointing to a missing account (invariant violation).
+    laravel::db::query!(
+        "INSERT INTO ai_credit_reservations
+            (public_id, owner_id, idempotency_key, amount, reserved_amount, ttl_secs, status,
+             meter_event_name, metadata_json, expires_at, finalized_at, created_at, updated_at)
+         VALUES
+            ('res_broken_1', 'missing_owner', 'k_broken', 5, 5, 60, 'reserved',
+             'ai_job', '{{}}', {past1}, NULL, {now}, {now})"
+    )
+    .insert()
+    .await?;
+    let good_id = good_res.id;
+    laravel::db::query!(
+        "UPDATE ai_credit_reservations SET expires_at = {past2} WHERE id = {good_id}"
+    )
+    .update()
+    .await?;
+
+    // First sweep with limit=1 encounters res_broken_1 and quarantines it.
+    assert_eq!(credits.release_expired_reservations(1).await.unwrap(), 0);
+    // Second sweep with limit=1 skips the quarantined row and releases good_res!
+    assert_eq!(credits.release_expired_reservations(1).await.unwrap(), 1);
+    assert_eq!(credits.account("good_user").await.unwrap().available, 10);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn reserve_idempotency_checks_ttl_and_corrupted_outbox_respects_lease(
+    app: Application,
+) -> laravel::Result<()> {
+    let credits = app.resolve::<AiCreditsService>().await;
+    credits
+        .grant(GrantCredits::new("ttl_user", 20, "g_ttl", "seed"))
+        .await
+        .unwrap();
+
+    let mut req1 = ReserveCredits::new("ttl_user", 5, "job_ttl", "ai_job");
+    req1.ttl_secs = Some(30);
+    let r = credits.reserve(req1).await.unwrap().into_reservation();
+
+    // Identical TTL replay -> Existing (even after heartbeat changes expires_at).
+    credits
+        .extend_reservation("ttl_user", &r.public_id, 600)
+        .await
+        .unwrap();
+    let mut same_ttl = ReserveCredits::new("ttl_user", 5, "job_ttl", "ai_job");
+    same_ttl.ttl_secs = Some(30);
+    assert!(matches!(
+        credits.reserve(same_ttl).await.unwrap(),
+        ReserveOutcome::Existing(_)
+    ));
+
+    // Different TTL replay on active reservation -> IdempotencyConflict.
+    let mut diff_ttl = ReserveCredits::new("ttl_user", 5, "job_ttl", "ai_job");
+    diff_ttl.ttl_secs = Some(3600);
+    assert!(matches!(
+        credits.reserve(diff_ttl).await.unwrap_err(),
+        AiCreditsError::IdempotencyConflict
+    ));
+
+    // Corrupted outbox metadata dead-letters cleanly when lease holds.
+    credits.commit("ttl_user", &r.public_id).await.unwrap();
+    laravel::db::query!("UPDATE ai_credit_outbox SET metadata_json = 'not-json'")
+        .update()
+        .await?;
+    let report = credits
+        .flush_outbox(10, |_ev| async { Ok(()) })
+        .await
+        .unwrap();
+    assert_eq!(report.dead_lettered, 1);
+    assert_eq!(report.lost_lease, 0);
+    assert_eq!(credits.failed_outbox_count().await.unwrap(), 1);
+
+    Ok(())
+}
+
+fn create_invalid_config_app() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("AI_CREDITS_MAX_OUTBOX_ATTEMPTS", "0"),
+        ])
+        .with_providers(|providers| {
+            providers.add(AiCreditsServiceProvider);
+        })
+        .refresh_database()
+        .create()
+}
+
+#[laravel::test(app = create_invalid_config_app)]
+async fn invalid_ai_credits_config_fails_closed_on_provider_resolution(
+    _app: Application,
+) -> laravel::Result<()> {
+    assert!(
+        laravel::container::resolve::<AiCreditsService>()
+            .await
+            .is_err(),
+        "invalid AI_CREDITS_* config must fail singleton resolution"
+    );
     Ok(())
 }
